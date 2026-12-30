@@ -1,4 +1,4 @@
--- BrutalSRGroblox - Custom Rig + Rage + Movement + Fly + Anti-Aim + Pitch + TP + Currency + Kill Aura
+-- BrutalSRGroblox - Custom Rig + Rage + Movement + Fly + Anti-Aim + Pitch + TP + Currency + Kill Aura + Shops
 -- Works on: Solara, Xeno, Krnl, Fluxus, Delta, Codex, Wave
 
 -- ============================================================
@@ -128,6 +128,16 @@ local S = {
     CurrencyFireRate = 20,
     CurrencyArgs = "",
     CurrencyTargetPath = "",
+
+    -- SHOPS
+    ShopRemotePath = "",
+    ShopNPCName = "",
+    ShopBuyRemotePath = "",
+    ShopItemId = "",
+    ShopQuantity = 1,
+    ShopAutoOpenOnFire = true,
+    ShopFireDelay = 0.2,
+    ShopLastFired = 0,
 
     UIScale = 100,
 }
@@ -627,6 +637,284 @@ if getgenv then
         return {
             hits = KillAura.HitCount,
             lastError = KillAura.LastError,
+        }
+    end
+end
+
+-- ============================================================
+-- SHOP CORE (NEW)
+-- ============================================================
+local Shop = {
+    LastFired = 0,
+    LastBuyFired = 0,
+    CachedRemotes = {},
+    CachedPrompts = {},
+    CachedDetectors = {},
+}
+
+local SHOP_KEYWORDS = {
+    "shop", "store", "merchant", "npc", "vendor", "buy", "sell",
+    "purchase", "open", "interact", "prompt", "dialog", "dialogue",
+    "item", "inventory", "trade", "offer", "coins", "cash", "money",
+    "reward", "claim", "buyitem", "purchaseitem", "shopopen",
+}
+
+local BUY_KEYWORDS = {
+    "buy", "purchase", "acquire", "claim", "checkout", "order",
+}
+
+local function scanShopRemotes()
+    print("========================================")
+    print("=== NPC SHOP REMOTE SCAN ===")
+    local found = {}
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+            local lower = obj.Name:lower()
+            for _, kw in ipairs(SHOP_KEYWORDS) do
+                if lower:find(kw, 1, true) then
+                    table.insert(found, obj)
+                    print(string.format("  [%s] %s | %s", kw, obj.ClassName, obj:GetFullName()))
+                    break
+                end
+            end
+        end
+    end
+    Shop.CachedRemotes = found
+    print(string.format("Total shop-related remotes: %d", #found))
+    print("========================================")
+    return found
+end
+
+local function scanProximityPrompts()
+    print("========================================")
+    print("=== PROXIMITY PROMPT SCAN ===")
+    local prompts = {}
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") then
+            local parentName = obj.Parent and obj.Parent:GetFullName() or "nil"
+            table.insert(prompts, obj)
+            print(string.format("  %s | Parent: %s | ActionText: %s | MaxDistance: %.1f",
+                obj:GetFullName(), parentName, obj.ActionText, obj.MaxActivationDistance))
+        end
+    end
+    Shop.CachedPrompts = prompts
+    print(string.format("Total prompts: %d", #prompts))
+    print("========================================")
+    return prompts
+end
+
+local function scanClickDetectors()
+    print("========================================")
+    print("=== CLICK DETECTOR SCAN ===")
+    local detectors = {}
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("ClickDetector") then
+            table.insert(detectors, obj)
+            print(string.format("  %s | Parent: %s | MaxDistance: %.1f",
+                obj:GetFullName(), obj.Parent and obj.Parent:GetFullName() or "nil",
+                obj.MaxActivationDistance))
+        end
+    end
+    Shop.CachedDetectors = detectors
+    print("========================================")
+    return detectors
+end
+
+local function fireAllProximityPrompts()
+    local prompts = scanProximityPrompts()
+    local fired = 0
+    for _, prompt in ipairs(prompts) do
+        local ok = pcall(function()
+            prompt:Fire()
+        end)
+        if ok then fired = fired + 1 end
+    end
+    print("[Shop] Fired", fired, "prompts")
+    return fired
+end
+
+local function firePromptByParentName(nameFragment)
+    if not nameFragment or nameFragment == "" then return 0 end
+    local count = 0
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") then
+            local pName = (obj.Parent and obj.Parent.Name or ""):lower()
+            if pName:find(nameFragment:lower(), 1, true) then
+                local ok = pcall(function() obj:Fire() end)
+                if ok then
+                    count = count + 1
+                    print("[Shop] Fired prompt on:", obj.Parent:GetFullName())
+                end
+            end
+        end
+    end
+    return count
+end
+
+local function fireClickDetector(detector)
+    if typeof(fireclickdetector) == "function" then
+        pcall(function() fireclickdetector(detector) end)
+        return true
+    end
+    local part = detector.Parent
+    if part and part:IsA("BasePart") then
+        local screenPos = Cam:WorldToViewportPoint(part.Position)
+        if screenPos.Z > 0 then
+            if VIM then
+                pcall(function()
+                    VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
+                    VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
+                end)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function fireAllClickDetectors()
+    local detectors = scanClickDetectors()
+    local fired = 0
+    for _, d in ipairs(detectors) do
+        if fireClickDetector(d) then fired = fired + 1 end
+    end
+    print("[Shop] Fired", fired, "click detectors")
+    return fired
+end
+
+local function fireShopRemote(npcName)
+    local path = S.ShopRemotePath
+    if (not path or path == "") then
+        warn("[Shop] No remote path set")
+        return false
+    end
+    local remote
+    for _, obj in ipairs(game:GetDescendants()) do
+        if (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction"))
+            and (obj:GetFullName() == path or obj.Name == path) then
+            remote = obj
+            break
+        end
+    end
+    if not remote then
+        warn("[Shop] Remote not found:", path)
+        return false
+    end
+
+    local argsList = {
+        { npcName },
+        { npcName, LP },
+        { LP, npcName },
+    }
+    local charsFolder = workspace:FindFirstChild(GameStructure.CharacterFolderName)
+    if charsFolder then
+        local npc = charsFolder:FindFirstChild(npcName)
+        if npc then
+            table.insert(argsList, { npc })
+            table.insert(argsList, { npc, LP })
+        end
+    end
+    local wsNpc = workspace:FindFirstChild(npcName)
+    if wsNpc then
+        table.insert(argsList, { wsNpc })
+        table.insert(argsList, { wsNpc, LP })
+    end
+
+    for i, args in ipairs(argsList) do
+        local ok, err = pcall(function()
+            if remote:IsA("RemoteEvent") then
+                remote:FireServer(table.unpack(args))
+            else
+                remote:InvokeServer(table.unpack(args))
+            end
+        end)
+        print(string.format("[Shop] Attempt %d: %s (%s)", i, ok and "OK" or "FAIL", tostring(err or "")))
+        if ok then
+            Shop.LastFired = tick()
+            return true
+        end
+    end
+    return false
+end
+
+local function fireBuyRemote(itemId, quantity)
+    local path = S.ShopBuyRemotePath
+    if not path or path == "" then
+        warn("[Shop] No buy remote path set")
+        return false
+    end
+    local remote
+    for _, obj in ipairs(game:GetDescendants()) do
+        if (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction"))
+            and (obj:GetFullName() == path or obj.Name == path) then
+            remote = obj
+            break
+        end
+    end
+    if not remote then
+        warn("[Shop] Buy remote not found:", path)
+        return false
+    end
+    quantity = quantity or 1
+    itemId = itemId or S.ShopItemId
+
+    local argsList = {
+        { itemId, quantity },
+        { itemId },
+        { { itemId = itemId, quantity = quantity } },
+        { S.ShopNPCName, itemId, quantity },
+        { itemId, quantity, S.ShopNPCName },
+    }
+    for i, args in ipairs(argsList) do
+        local ok, err = pcall(function()
+            if remote:IsA("RemoteEvent") then
+                remote:FireServer(table.unpack(args))
+            else
+                remote:InvokeServer(table.unpack(args))
+            end
+        end)
+        print(string.format("[Shop] Buy attempt %d: %s (%s)", i, ok and "OK" or "FAIL", tostring(err or "")))
+        if ok then
+            Shop.LastBuyFired = tick()
+            return true
+        end
+    end
+    return false
+end
+
+local function openAndBuy(itemId, quantity)
+    if S.ShopAutoOpenOnFire then
+        fireShopRemote(S.ShopNPCName)
+        task.wait(S.ShopFireDelay or 0.2)
+    end
+    return fireBuyRemote(itemId, quantity)
+end
+
+local function fireAllShopRemotes()
+    local remotes = scanShopRemotes()
+    local fired = 0
+    for _, r in ipairs(remotes) do
+        local ok = pcall(function()
+            if r:IsA("RemoteEvent") then
+                r:FireServer()
+            else
+                r:InvokeServer()
+            end
+        end)
+        if ok then fired = fired + 1 end
+    end
+    print("[Shop] Fired", fired, "shop remotes")
+    return fired
+end
+
+if getgenv then
+    getgenv().ShopStats = function()
+        return {
+            lastFired = Shop.LastFired,
+            lastBuyFired = Shop.LastBuyFired,
+            cachedRemotes = #Shop.CachedRemotes,
+            cachedPrompts = #Shop.CachedPrompts,
+            cachedDetectors = #Shop.CachedDetectors,
         }
     end
 end
@@ -1601,6 +1889,7 @@ local AATab = createTab("Anti-Aim", "⟲", "spin · jitter · pitch")
 local CamTab = createTab("Camera", "▣", "third person · ui scale")
 local TracerTab = createTab("Tracers", "═", "bullet tracers")
 local CurrencyTab = createTab("Currency", "$", "remote scanner · auto fire")
+local ShopsTab = createTab("Shops", "▤", "npc stores · prompts · buy remotely")
 local ConfigTab = createTab("Configs", "⚙", "save and load settings")
 
 -- RAGE TAB
@@ -1726,7 +2015,7 @@ do
         function() S.AimMaxDelta = math.clamp(S.AimMaxDelta + 5, 1, 200) end)
 end
 
--- MOVEMENT TAB (bhop speed slider added, walk 0-1000, fly 0-500)
+-- MOVEMENT TAB
 do
     local left, right = MoveTab.makeColumns()
     createSection(left, "Bhop")
@@ -1961,6 +2250,89 @@ do
         S.CurrencyAutoFire = false
         print("[Currency] Auto-fire stopped")
     end, Theme.CardBg)
+end
+
+-- SHOPS TAB (NEW)
+do
+    local left, right = ShopsTab.makeColumns()
+
+    createSection(left, "Scanner")
+    createTextButton(left, "Scan Shop Remotes", scanShopRemotes, Theme.CardBg)
+    createTextButton(left, "Scan ProximityPrompts", scanProximityPrompts, Theme.CardBg)
+    createTextButton(left, "Scan ClickDetectors", scanClickDetectors, Theme.CardBg)
+    createTextButton(left, "Scan ALL Remotes", function()
+        print("========================================")
+        print("=== FULL REMOTE SCAN ===")
+        local c = 0
+        for _, obj in ipairs(game:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+                c = c + 1
+                print(string.format("  %s | %s", obj.ClassName, obj:GetFullName()))
+            end
+        end
+        print(string.format("Total: %d", c))
+        print("========================================")
+    end, Theme.CardBg)
+
+    createSection(left, "Bulk Fire")
+    createTextButton(left, "Fire ALL ProximityPrompts", fireAllProximityPrompts, Theme.CardBg)
+    createTextButton(left, "Fire ALL ClickDetectors", fireAllClickDetectors, Theme.CardBg)
+    createTextButton(left, "Fire ALL Shop Remotes", fireAllShopRemotes, Theme.CardBg)
+    createTextButton(left, "Fire Prompt by NPC Name", function()
+        local n = firePromptByParentName(S.ShopNPCName)
+        print("[Shop] Fired", n, "prompts matching:", S.ShopNPCName)
+    end, Theme.CardBg)
+
+    createSection(left, "Stats")
+    createTextButton(left, "Show Shop Stats", function()
+        local s = getgenv().ShopStats and getgenv().ShopStats() or {}
+        print("[Shop] Last fired:", s.lastFired or 0)
+        print("[Shop] Last buy fired:", s.lastBuyFired or 0)
+        print("[Shop] Cached remotes:", s.cachedRemotes or 0)
+        print("[Shop] Cached prompts:", s.cachedPrompts or 0)
+        print("[Shop] Cached detectors:", s.cachedDetectors or 0)
+    end, Theme.CardBg)
+
+    createSection(right, "Open Store Remotely")
+    createTextBox(right, "Shop remote path (full or name)...", S.ShopRemotePath, function(v)
+        S.ShopRemotePath = v
+    end)
+    createTextBox(right, "NPC name (e.g. Merchant)", S.ShopNPCName, function(v)
+        S.ShopNPCName = v
+    end)
+    createBindableToggle(right, "Auto-Open Before Buy", "ShopAutoOpenOnFire")
+    createValueRow(right, "Open Delay (ms)", function() return math.floor(S.ShopFireDelay * 1000) end,
+        function() S.ShopFireDelay = math.clamp(S.ShopFireDelay - 0.05, 0.01, 2.0) end,
+        function() S.ShopFireDelay = math.clamp(S.ShopFireDelay + 0.05, 0.01, 2.0) end)
+    createTextButton(right, "Open Store", function()
+        local ok = fireShopRemote(S.ShopNPCName)
+        print("[Shop] Open store:", ok and "OK" or "FAILED")
+    end, Theme.CardBg)
+
+    createSection(right, "Buy Item")
+    createTextBox(right, "Buy remote path...", S.ShopBuyRemotePath, function(v)
+        S.ShopBuyRemotePath = v
+    end)
+    createTextBox(right, "Item ID / Name", S.ShopItemId, function(v)
+        S.ShopItemId = v
+    end)
+    createValueRow(right, "Quantity", function() return S.ShopQuantity end,
+        function() S.ShopQuantity = math.clamp(S.ShopQuantity - 1, 1, 999) end,
+        function() S.ShopQuantity = math.clamp(S.ShopQuantity + 1, 1, 999) end)
+    createTextButton(right, "Buy Item Now", function()
+        local ok = fireBuyRemote(S.ShopItemId, S.ShopQuantity)
+        print("[Shop] Buy:", ok and "OK" or "FAILED")
+    end, Theme.CardBg)
+    createTextButton(right, "Open + Buy", function()
+        local ok = openAndBuy(S.ShopItemId, S.ShopQuantity)
+        print("[Shop] Open+Buy:", ok and "OK" or "FAILED")
+    end, Theme.CardBg)
+
+    createSection(right, "Info")
+    createLabel(right, "Tip: use Scanners first, then paste the full remote")
+    createLabel(right, "path you found into the boxes above.")
+    createLabel(right, "ProximityPrompt:Fire() bypasses client-side")
+    createLabel(right, "distance checks; server may still validate.")
 end
 
 -- CONFIGS TAB
@@ -2784,394 +3156,135 @@ local function getHitboxFor(model, kind)
     end
     if kind == "Torso" then
         return model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+            or model:FindFirstChild("HumanoidRootPart")
+    end
+    if kind == "Legs" then
+        return model:FindFirstChild("LeftUpperLeg") or model:FindFirstChild("LeftLeg")
             or model:FindFirstChild("LowerTorso") or model:FindFirstChild("HumanoidRootPart")
-            or model:FindFirstChild("Head")
     end
-    return model:FindFirstChild("LeftUpperLeg") or model:FindFirstChild("RightUpperLeg")
-        or model:FindFirstChild("Left Leg") or model:FindFirstChild("Right Leg")
-        or model:FindFirstChild("LowerTorso") or model:FindFirstChild("UpperTorso")
-        or model:FindFirstChild("Torso")
+    return model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
 end
 
-local function hasLOS(part)
-    if not S.RageWallCheck then return true end
-    if not part then return false end
-    local o = Cam.CFrame.Position
-    local d = part.Position - o
-    local rp = RaycastParams.new()
-    rp.FilterType = Enum.RaycastFilterType.Exclude
-    rp.FilterDescendantsInstances = { LP.Character, Cam }
-    rp.IgnoreWater = true
-    local res = workspace:Raycast(o, d, rp)
-    if not res then return true end
-    return res.Instance == part or res.Instance:IsDescendantOf(part.Parent)
-end
+-- ============================================================
+-- MAIN LOOP
+-- ============================================================
+local lastFrame = tick()
 
-local function pressM1()
-    local c = LP.Character
-    if not c then return end
-    if typeof(mouse1click) == "function" then
-        if pcall(mouse1click) then return end
-    end
-    if typeof(mouse1press) == "function" and typeof(mouse1release) == "function" then
-        if pcall(function() mouse1press(); task.wait(0.01); mouse1release() end) then return end
-    end
-    if typeof(keypress) == "function" then
-        if pcall(function()
-            keypress(0x01); task.wait(0.01)
-            if typeof(keyrelease) == "function" then keyrelease(0x01) end
-        end) then return end
-    end
-    local tool = c:FindFirstChildOfClass("Tool")
-    if tool then pcall(function() tool:Activate() end) return end
-    if VIM then
-        local p = UIS:GetMouseLocation()
-        pcall(function()
-            VIM:SendMouseButtonEvent(p.X, p.Y, 0, true, game, 0)
-            task.wait(0.01)
-            VIM:SendMouseButtonEvent(p.X, p.Y, 0, false, game, 0)
-        end)
-    end
-end
+local function step()
+    local dt = tick() - lastFrame
+    lastFrame = tick()
 
-local lastShot = 0
-local aimRef, aimActive = nil, false
-
-local function findTarget(hitboxKind, fov, maxDist)
-    local myChar = LP.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if not myRoot then myRoot = { Position = Cam.CFrame.Position } end
-    local look = Cam.CFrame.LookVector
-    local camPos = Cam.CFrame.Position
-    local cosT = fov >= 360 and -1 or math.cos(math.rad(fov * 0.5))
-    local best = nil
-    local bestPart = nil
-    local bestDot = cosT
-    for _, entry in ipairs(targetData) do
-        local m = entry.model
-        local p = entry.plr
-        if m and m.Parent and not isDead(m, p) then
-            local part = getHitboxFor(m, hitboxKind)
-            if part then
-                local wd = (part.Position - myRoot.Position).Magnitude
-                if wd <= (maxDist or 500) then
-                    local d = part.Position - camPos
-                    if d.Magnitude > 0.1 then
-                        local dot = look:Dot(d.Unit)
-                        if dot >= cosT and dot > bestDot then
-                            bestDot = dot; best = m; bestPart = part
-                        end
-                    end
+    -- Movement
+    if S.Bhop then
+        local char = LP.Character
+        if char then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum and UIS:IsKeyDown(Enum.KeyCode.Space) then
+                if S.BhopSpeedBoost then
+                    pcall(function() hum.WalkSpeed = S.BhopSpeed end)
+                end
+                if hum.FloorMaterial ~= Enum.Material.Air then
+                    pcall(function() hum.Jump = true end)
+                end
+            elseif S.BhopSpeedBoost then
+                local ch = LP.Character
+                local h = ch and ch:FindFirstChildOfClass("Humanoid")
+                if h and S.SpeedHack then
+                    pcall(function() h.WalkSpeed = S.SpeedValue end)
+                elseif h and not S.SpeedHack then
+                    pcall(function() h.WalkSpeed = 16 end)
                 end
             end
         end
     end
-    return best, bestPart
-end
 
--- ============================================================
--- RAGE AIMBOT
--- ============================================================
-local rageLastShot = 0
-local rageLockedTarget = nil
-local rageLockedFrames = 0
-local rageLockedPos = nil
+    movementStep()
 
-local function rageStep()
-    if not S.RageAimbot then
-        rageLockedTarget = nil; rageLockedFrames = 0; rageLockedPos = nil
-        return
-    end
-    local target, part = findTarget(S.RageHitbox, S.RageFOV, S.RageMaxDistance)
-    if not part then
-        rageLockedTarget = nil; rageLockedFrames = 0; rageLockedPos = nil
-        return
-    end
-    if not hasLOS(part) then
-        rageLockedTarget = nil; rageLockedFrames = 0; rageLockedPos = nil
-        return
-    end
-    local vel = nil
-    pcall(function() vel = part.AssemblyLinearVelocity or part.Velocity end)
-    local speed = vel and vel.Magnitude or 0
-    local leadTime = S.RagePrediction
-    if S.RageAdaptiveLead and speed > 10 then
-        leadTime = leadTime + math.min(speed * 0.005, 0.08)
-    end
-    local aimPos = part.Position
-    if vel and speed > 1 then aimPos = part.Position + vel * leadTime end
-    if rageLockedTarget ~= part then
-        rageLockedTarget = part; rageLockedFrames = 0; rageLockedPos = nil
-    end
-    pcall(function() Cam.CFrame = CFrame.lookAt(Cam.CFrame.Position, aimPos) end)
-    local look = Cam.CFrame.LookVector
-    local toTarget = aimPos - Cam.CFrame.Position
-    if toTarget.Magnitude < 0.1 then
-        rageLockedFrames = 0; rageLockedPos = nil; return
-    end
-    local dot = math.clamp(look:Dot(toTarget.Unit), -1, 1)
-    local angleDeg = math.deg(math.acos(dot))
-    if angleDeg <= S.RageFireAngle then
-        if rageLockedPos and (aimPos - rageLockedPos).Magnitude > 2 then rageLockedFrames = 0 end
-        rageLockedPos = aimPos
-        rageLockedFrames = rageLockedFrames + 1
-        if rageLockedFrames >= S.RageLockFrames then
-            if S.RageAutoShoot then
-                if tick() - rageLastShot >= S.RageShootDelay then
-                    rageLastShot = tick()
-                    pressM1()
-                    if S.Tracers then createTracer(Cam.CFrame.Position, aimPos, S.TracerColor, S.TracerThickness) end
-                end
-            end
-        end
+    -- Fly
+    if S.Fly then
+        if not flyActive then enableFly() end
     else
-        rageLockedFrames = 0; rageLockedPos = nil
+        if flyActive then disableFly() end
     end
-end
 
--- ============================================================
--- SILENT AIM
--- ============================================================
-local silentLastFire = 0
-local silentStableSince = 0
-local silentLastLook = nil
+    -- Anti-Aim
+    antiAimStep()
 
-local function silentAimStep()
-    if not S.SilentAim then silentLastLook = nil silentStableSince = 0 return end
-    if S.Aimbot or S.RageAimbot then return end
-    local now = tick()
-    local target, part = findTarget(S.SilentAimHitbox, S.SilentAimFOV, S.RageMaxDistance)
-    if not part then silentLastLook = nil silentStableSince = 0 return end
-    if not hasLOS(part) then return end
-    local camPos = Cam.CFrame.Position
-    local look = Cam.CFrame.LookVector
-    local toTarget = part.Position - camPos
-    if toTarget.Magnitude < 0.1 then return end
-    local ang = math.deg(math.acos(math.clamp(look:Dot(toTarget.Unit), -1, 1)))
-    if ang > S.SilentAimAngleThreshold then return end
-    if silentLastLook then
-        if look:Dot(silentLastLook) > 0.9995 then
-            if silentStableSince == 0 then silentStableSince = now end
-        else silentStableSince = 0 end
-    else silentStableSince = 0 end
-    silentLastLook = look
-    if S.SilentAimSettle > 0 then
-        if silentStableSince == 0 or (now - silentStableSince) < S.SilentAimSettle then return end
+    -- Third person
+    thirdStep()
+
+    -- Kill Aura
+    killAuraStep()
+    updateKillAuraRing()
+
+    -- ESP
+    if S.BoxESP then
+        for _, entry in ipairs(targetData) do updBoxEntry(entry) end
+    else
+        if next(boxes) then clearBoxes() end
     end
-    if now - silentLastFire < 0.05 then return end
-    silentLastFire = now
-    local savedCFrame = Cam.CFrame
-    local snapCFrame = CFrame.lookAt(camPos, part.Position)
-    pcall(function() Cam.CFrame = snapCFrame end)
-    pcall(function() pressM1() end)
-    pcall(function() Cam.CFrame = savedCFrame end)
-    if S.Tracers then createTracer(camPos, part.Position, S.TracerColor, S.TracerThickness) end
-end
-
-local function aimStep()
-    if not S.Aimbot then aimActive = false aimRef = nil return end
-    local cP = Vector2.new(Cam.ViewportSize.X/2, Cam.ViewportSize.Y/2)
-    local rad = (S.FOV/180) * (Cam.ViewportSize.Y * 0.55)
-    local bp, bd = nil, math.huge
-    for _, entry in ipairs(targetData) do
-        local m = entry.model
-        local p = entry.plr
-        if m and m.Parent and not isDead(m, p) then
-            local parts = {}
-            if S.HitboxHead then table.insert(parts, m:FindFirstChild("Head")) end
-            if S.HitboxTorso then table.insert(parts, m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso") or m:FindFirstChild("HumanoidRootPart")) end
-            if S.HitboxLegs then table.insert(parts, m:FindFirstChild("LeftUpperLeg")) end
-            for _, p2 in ipairs(parts) do
-                if p2 then
-                    local pos, on = Cam:WorldToViewportPoint(p2.Position)
-                    if on and pos.Z > 0 then
-                        local d = (Vector2.new(pos.X, pos.Y) - cP).Magnitude
-                        if d <= rad and d < bd then bd = d; bp = p2 end
-                    end
-                end
-            end
-        end
+    if S.SkeletonESP then
+        for _, entry in ipairs(targetData) do updSkeletonEntry(entry) end
+    else
+        if next(skeletons) then clearSkeletons() end
     end
-    if not bp then aimActive = false aimRef = nil return end
-    local desired = CFrame.lookAt(Cam.CFrame.Position, bp.Position)
-    if not aimActive then aimActive = true aimRef = Cam.CFrame end
-    local blend = math.clamp(S.AimSmoothing, 0.01, 1)
-    local nc = aimRef:Lerp(desired, blend)
-    pcall(function() Cam.CFrame = nc end)
-    aimRef = nc
-end
-
--- ============================================================
--- BHOP
--- ============================================================
-local bhopHeld = false
-
-local function bhopStep()
-    if not S.Bhop or not bhopHeld then return end
-    local c = LP.Character
-    if not c then return end
-    local h = c:FindFirstChildOfClass("Humanoid")
-    local r = c:FindFirstChild("HumanoidRootPart")
-    if not h or not r then return end
-    if h.FloorMaterial ~= Enum.Material.Air and r.AssemblyLinearVelocity.Y <= 0.05 then
-        h.Jump = true
-        pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
-    else h.Jump = true end
-    if S.BhopSpeedBoost then pcall(function() h.WalkSpeed = S.BhopSpeed end) end
-end
-
-task.spawn(function()
-    local wasBoost = false
-    while true do
-        local active = S.BhopSpeedBoost and S.Bhop and bhopHeld
-        if active then wasBoost = true
-        elseif wasBoost then
-            local c = LP.Character
-            if c then
-                local h = c:FindFirstChildOfClass("Humanoid")
-                if h then pcall(function() h.WalkSpeed = 16 end) end
-            end
-            wasBoost = false
-        end
-        task.wait(0.2)
+    if S.Chams then
+        for _, entry in ipairs(targetData) do updChamsEntry(entry) end
+    else
+        if next(highlights) then clearChams() end
     end
-end)
 
--- ============================================================
--- FOV CIRCLE
--- ============================================================
-local fovCircle = Instance.new("Frame")
-fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
-fovCircle.Position = UDim2.fromScale(0.5, 0.5)
-fovCircle.BackgroundTransparency = 1
-fovCircle.Visible = false
-fovCircle.Parent = gui
-Instance.new("UICorner", fovCircle).CornerRadius = UDim.new(1, 0)
-local cs = Instance.new("UIStroke")
-cs.Thickness = 1.5
-cs.Color = Theme.Accent
-cs.Parent = fovCircle
-
--- ============================================================
--- KEYBINDS
--- ============================================================
-UIS.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    if i.KeyCode == Enum.KeyCode.Space then bhopHeld = true end
-    for k, kb in pairs(Binds) do
-        if kb and i.KeyCode == kb then
-            if k == "MenuToggle" then
-                Menu.Visible = not Menu.Visible
-            elseif S[k] ~= nil then
-                S[k] = not S[k]
-                if not S[k] then
-                    if k == "BoxESP" then clearBoxes() end
-                    if k == "SkeletonESP" then clearSkeletons() end
-                    if k == "Chams" then clearChams() end
-                    if k == "ThirdPerson" and tp.active then disableThirdPerson() end
-                    if k == "NoClip" then disableNoClip() end
-                    if k == "Fly" then disableFly() end
-                    if k == "SpeedHack" then
-                        local char = LP.Character
-                        local hum = char and char:FindFirstChildOfClass("Humanoid")
-                        if hum then pcall(function() hum.WalkSpeed = 16 end) end
-                    end
-                    if k == "JumpPowerHack" then
-                        local char = LP.Character
-                        local hum = char and char:FindFirstChildOfClass("Humanoid")
-                        if hum then pcall(function() hum.JumpPower = 50 end) end
-                    end
-                end
-            end
-        end
-    end
-end)
-
-UIS.InputEnded:Connect(function(i)
-    if i.KeyCode == Enum.KeyCode.Space then bhopHeld = false end
-end)
-
--- ============================================================
--- MAIN LOOPS
--- ============================================================
-pcall(function() RunService:UnbindFromRenderStep("BrutalSRG_Render") end)
-
-RunService:BindToRenderStep("BrutalSRG_Render", Enum.RenderPriority.Camera.Value + 1, function()
-    Cam = workspace.CurrentCamera
-    if S.AntiAim then antiAimStep() end
-    if S.RageAimbot then rageStep()
-    elseif S.SilentAim then silentAimStep()
-    elseif S.ThirdPerson then thirdStep()
-    else aimStep() end
-end)
-
-local killAuraConn = RunService.Heartbeat:Connect(function()
-    if S.KillAura then
-        pcall(killAuraStep)
-    end
-end)
-
-local killAuraRingConn = RunService.Heartbeat:Connect(function()
-    pcall(updateKillAuraRing)
-end)
-
-local bhopConn = RunService.Stepped:Connect(function() bhopStep() end)
-
-local moveConn = RunService.Heartbeat:Connect(function()
-    if S.NoClip or S.SpeedHack or S.JumpPowerHack then movementStep() end
-end)
-
-local flyBindConn = UIS.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    if not S.Fly then return end
-    if i.KeyCode == Enum.KeyCode.F then enableFly() end
-end)
-
-local flyReleaseConn = UIS.InputEnded:Connect(function(i)
-    if i.KeyCode == Enum.KeyCode.F then disableFly() end
-end)
-
-local lastRender = 0
-local renderConn = RunService.RenderStepped:Connect(function()
-    fovCircle.Visible = S.FOVVisual
-    if S.FOVVisual then fovCircle.Size = UDim2.fromOffset(S.FOV * 2.8, S.FOV * 2.8) end
-    local now = tick()
-    if now - lastRender >= 0.022 then
-        lastRender = now
-        for _, entry in ipairs(targetData) do
-            if S.BoxESP then updBoxEntry(entry) end
-            if S.SkeletonESP then updSkeletonEntry(entry) end
-            if S.Chams then updChamsEntry(entry) end
-        end
-    end
+    -- Tracers
     if S.Tracers then
         for _, t in ipairs(activeTracers) do updTracer(t) end
+        cleanTracers()
+    else
+        for _, t in ipairs(activeTracers) do pcall(function() t.Frame:Destroy() end) end
+        activeTracers = {}
     end
-    cleanTracers()
+end
+
+-- ============================================================
+-- KEYBINDS + INPUT
+-- ============================================================
+UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    local key = input.KeyCode
+
+    if key == Binds.MenuToggle then
+        Menu.Visible = not Menu.Visible
+        return
+    end
+
+    for name, bind in pairs(Binds) do
+        if bind and bind == key and S[name] ~= nil then
+            S[name] = not S[name]
+            for _, refreshFn in ipairs(UIWidgets) do pcall(refreshFn) end
+            break
+        end
+    end
 end)
 
 -- ============================================================
--- CLEANUP
+-- MAIN RENDER LOOP
+-- ============================================================
+local conn = RunService.RenderStepped:Connect(function()
+    pcall(step)
+end)
+
+-- ============================================================
+-- CLEANUP HOOK
 -- ============================================================
 if getgenv then
     getgenv().BrutalSRGCleanup = function()
-        pcall(function() RunService:UnbindFromRenderStep("BrutalSRG_Render") end)
-        pcall(function() bhopConn:Disconnect() end)
-        pcall(function() moveConn:Disconnect() end)
-        pcall(function() flyBindConn:Disconnect() end)
-        pcall(function() flyReleaseConn:Disconnect() end)
-        pcall(function() renderConn:Disconnect() end)
-        pcall(function() killAuraConn:Disconnect() end)
-        pcall(function() killAuraRingConn:Disconnect() end)
-        pcall(function() if tp.active then disableThirdPerson() end end)
-        pcall(function() disableNoClip() end)
+        pcall(function() conn:Disconnect() end)
         pcall(function() disableFly() end)
+        pcall(function() disableThirdPerson() end)
+        pcall(function() disableNoClip() end)
         pcall(function() gui:Destroy() end)
+        getgenv().BrutalSRGCleanup = nil
     end
 end
 
-print("=== BrutalSRGroblox loaded ===")
-print("Executor:", EXECUTOR_NAME)
-print("GUI parent:", parentName)
-print("INSERT = Toggle Menu")
-print("Kill Aura: Rage tab")
+print("[BrutalSRG] Loaded. Press Insert to toggle menu.")
